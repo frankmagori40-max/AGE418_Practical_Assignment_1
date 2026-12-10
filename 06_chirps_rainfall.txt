@@ -1,0 +1,398 @@
+// ============================================================
+// 06_chirps_rainfall (with charts)
+// AGE 418 Practical Assignment 1: Kondoa and Bahi, Dodoma
+// CHIRPS Daily Rainfall: daily and monthly district-level statistics
+// Analysis period: January 2016 to November 2026
+// ============================================================
+
+
+// ---------- 0. SETTINGS ----------
+var START_DATE = '2016-01-01';
+var END_DATE = '2026-11-22';  // Exclusive: data are included up to 21 November 2026
+var N_MONTHS = 131;           // January 2016 through November 2026
+var SCALE_M = 5566;            // Approximate CHIRPS pixel size in metres
+var MAP_YEAR = '2025';
+var DISTRICTS = ['Kondoa', 'Bahi'];
+var DISTRICT_COLORS = ['#1f78b4', '#e31a1c'];
+
+
+// ---------- 1. STUDY AREA ----------
+// Google Earth Engine Cloud Asset
+var wards = ee.FeatureCollection(
+  'projects/age418-frank/assets/tz_wards_2022_gee'
+);
+
+// The asset is expected to contain the fields 'reg_name' and 'dist_name'.
+print('Ward boundary asset:', wards);
+print('Asset property names:', wards.first().propertyNames());
+
+var study = wards
+  .filter(ee.Filter.eq('reg_name', 'Dodoma'))
+  .filter(ee.Filter.inList('dist_name', DISTRICTS));
+
+print('Number of selected wards:', study.size());
+
+var aoi = study.geometry().simplify(500);
+
+// Create one feature for each district.
+var kondoaGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Kondoa'))
+  .geometry()
+  .simplify(500);
+
+var bahiGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Bahi'))
+  .geometry()
+  .simplify(500);
+
+var districtsFC = ee.FeatureCollection([
+  ee.Feature(kondoaGeometry, {district: 'Kondoa'}),
+  ee.Feature(bahiGeometry, {district: 'Bahi'})
+]);
+
+Map.centerObject(aoi, 8);
+
+Map.addLayer(
+  study.style({
+    color: '000000',
+    fillColor: '00000000',
+    width: 1
+  }),
+  {},
+  'Kondoa and Bahi Ward Boundaries'
+);
+
+
+// ---------- 2. LOAD CHIRPS DAILY RAINFALL ----------
+// CHIRPS precipitation is measured in millimetres per day.
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterBounds(aoi)
+  .filterDate(START_DATE, END_DATE)
+  .select('precipitation');
+
+print('Number of CHIRPS daily images:', chirps.size());
+
+// Print the most recent date available within the selected period.
+// This avoids trying to construct a date from an empty collection.
+var latestImage = ee.Image(
+  chirps.sort('system:time_start', false).first()
+);
+
+print(
+  'Latest CHIRPS image date in the selected period:',
+  latestImage.date().format('YYYY-MM-dd')
+);
+
+
+// ---------- 3. DAILY RAINFALL STATISTICS BY DISTRICT ----------
+// Calculate the spatial mean of daily rainfall for each district.
+// A list is used because ImageCollection.map() must return images,
+// whereas this operation returns a FeatureCollection for each image.
+var dailyImageList = chirps.toList(chirps.size());
+
+var dailyFeatureCollections = dailyImageList.map(function(item) {
+  var image = ee.Image(item);
+  var imageDate = image.date().format('YYYY-MM-dd');
+
+  var districtStatistics = image.reduceRegions({
+    collection: districtsFC,
+    reducer: ee.Reducer.mean(),
+    scale: SCALE_M,
+    tileScale: 4
+  });
+
+  return districtStatistics.map(function(feature) {
+    return ee.Feature(null, {
+      date: imageDate,
+      district: feature.get('district'),
+      rain_mm: feature.get('mean')
+    });
+  });
+});
+
+var dailyFC = ee.FeatureCollection(dailyFeatureCollections).flatten();
+
+print('Daily rainfall results (first 10 records):', dailyFC.limit(10));
+
+
+// ---------- 4. EXPORT DAILY RAINFALL TO GOOGLE DRIVE ----------
+Export.table.toDrive({
+  collection: dailyFC,
+  description: 'CHIRPS_daily_by_district_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: ['date', 'district', 'rain_mm']
+});
+
+
+// ---------- 5. MONTHLY TOTAL RAINFALL BY DISTRICT ----------
+// Sum daily precipitation images to obtain monthly accumulated rainfall.
+// The district mean is then calculated from the monthly accumulated image.
+// 'year' and 'month' properties are added for the charts in Section 9.
+var startDate = ee.Date(START_DATE);
+
+var monthlyFC = ee.FeatureCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(function(monthNumber) {
+    var monthStart = startDate.advance(monthNumber, 'month');
+    var monthEnd = monthStart.advance(1, 'month');
+
+    // Restrict the final month to END_DATE.
+    var effectiveEnd = ee.Date(
+      ee.Number(monthEnd.millis()).min(ee.Date(END_DATE).millis())
+    );
+
+    var monthlyCollection = chirps.filterDate(
+      monthStart,
+      effectiveEnd
+    );
+
+    var numberOfDays = monthlyCollection.size();
+
+    // A masked image provides the expected band if a month has no data.
+    var emptyRainImage = ee.Image.constant(0)
+      .rename('rain_mm')
+      .updateMask(ee.Image.constant(0));
+
+    var monthlyRainfall = ee.Image(ee.Algorithms.If(
+      numberOfDays.gt(0),
+      monthlyCollection.sum().rename('rain_mm'),
+      emptyRainImage
+    ));
+
+    var districtStatistics = monthlyRainfall.reduceRegions({
+      collection: districtsFC,
+      reducer: ee.Reducer.mean(),
+      scale: SCALE_M,
+      tileScale: 4
+    });
+
+    return districtStatistics.map(function(feature) {
+      return ee.Feature(null, {
+        date: monthStart.format('YYYY-MM'),
+        year: monthStart.get('year'),
+        month: monthStart.get('month'),
+        district: feature.get('district'),
+        n_days: numberOfDays,
+        rain_mm: feature.get('mean')
+      });
+    });
+  })
+).flatten();
+
+print('Monthly rainfall results (first 10 records):', monthlyFC.limit(10));
+
+
+// ---------- 6. EXPORT MONTHLY RAINFALL TO GOOGLE DRIVE ----------
+Export.table.toDrive({
+  collection: monthlyFC,
+  description: 'CHIRPS_monthly_by_district_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: ['date', 'district', 'n_days', 'rain_mm']
+});
+
+
+// ---------- 7. RAINFALL MAPS ----------
+// Annual accumulated rainfall for the selected map year.
+var mapStart = MAP_YEAR + '-01-01';
+var mapEnd = (Number(MAP_YEAR) + 1) + '-01-01';
+
+var rainfall2025 = chirps
+  .filterDate(mapStart, mapEnd)
+  .sum()
+  .rename('annual_rainfall_mm')
+  .clip(aoi);
+
+// Mean annual accumulated rainfall for the complete calendar years
+// 2016 to 2025 (10 years).
+var rainfall2016to2025 = chirps
+  .filterDate('2016-01-01', '2026-01-01')
+  .sum()
+  .divide(10)
+  .rename('mean_annual_rainfall_mm')
+  .clip(aoi);
+
+var rainfallPalette = [
+  '#ffffcc',
+  '#a1dab4',
+  '#41b6c4',
+  '#2c7fb8',
+  '#253494'
+];
+
+Map.addLayer(
+  rainfall2016to2025,
+  {
+    min: 300,
+    max: 1000,
+    palette: rainfallPalette
+  },
+  'Mean Annual Rainfall 2016-2025 (mm)'
+);
+
+Map.addLayer(
+  rainfall2025,
+  {
+    min: 300,
+    max: 1000,
+    palette: rainfallPalette
+  },
+  'Annual Rainfall ' + MAP_YEAR + ' (mm)',
+  false
+);
+
+Map.addLayer(
+  study.style({
+    color: '000000',
+    fillColor: '00000000',
+    width: 1
+  }),
+  {},
+  'Ward Boundaries',
+  true
+);
+
+
+// ---------- 8. FINAL PROCESSING INFORMATION ----------
+print('PROCESSING SCRIPT INITIALIZED');
+print('Study area: Kondoa and Bahi Districts, Dodoma Region');
+print('Rainfall dataset: CHIRPS Daily');
+print('Rainfall unit: millimetres (mm)');
+print('Analysis start date:', START_DATE);
+print('Analysis end date (exclusive):', END_DATE);
+print('Number of months requested:', N_MONTHS);
+print('Map year:', MAP_YEAR);
+print('Daily and monthly CSV exports are available in the Tasks tab.');
+print('Click RUN for each export task to save the files to Google Drive.');
+
+
+// ============================================================
+// ---------- 9. GRAPH OUTPUTS (Console tab) ----------
+// ============================================================
+
+// ----- 9.1 Monthly rainfall time series (Jan 2016 - Nov 2026) -----
+// Note: November 2026 is a partial month (data up to 21 November).
+var monthlyChart = ui.Chart.feature
+  .groups({
+    features: monthlyFC,
+    xProperty: 'date',
+    yProperty: 'rain_mm',
+    seriesProperty: 'district'
+  })
+  .setChartType('LineChart')
+  .setOptions({
+    title: 'Monthly Total Rainfall (CHIRPS), Kondoa and Bahi, 2016-2026',
+    hAxis: {
+      title: 'Month (YYYY-MM)',
+      slantedText: true,
+      slantedTextAngle: 90,
+      showTextEvery: 6
+    },
+    vAxis: {title: 'Rainfall (mm/month)', viewWindow: {min: 0}},
+    colors: DISTRICT_COLORS,
+    lineWidth: 2,
+    pointSize: 0,
+    legend: {position: 'top'}
+  });
+print(monthlyChart);
+
+
+// ----- 9.2 Mean monthly rainfall (seasonal cycle, 2016-2025) -----
+// Only complete years (2016-2025) are used, so the partial
+// month of November 2026 does not bias the average.
+var monthNames = ee.List([
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+]);
+
+var completeYearsFC = monthlyFC.filter(ee.Filter.lte('year', 2025));
+
+var climatologyFC = ee.FeatureCollection(
+  ee.List.sequence(1, 12).map(function(m) {
+    m = ee.Number(m);
+    return ee.FeatureCollection(DISTRICTS.map(function(d) {
+      var subset = completeYearsFC
+        .filter(ee.Filter.eq('month', m))
+        .filter(ee.Filter.eq('district', d));
+      return ee.Feature(null, {
+        month_no: m.format('%02d'),
+        month_name: monthNames.get(m.subtract(1)),
+        district: d,
+        rain_mm: subset.aggregate_mean('rain_mm')
+      });
+    }));
+  })
+).flatten();
+
+var climatologyChart = ui.Chart.feature
+  .groups({
+    features: climatologyFC.sort('month_no'),
+    xProperty: 'month_name',
+    yProperty: 'rain_mm',
+    seriesProperty: 'district'
+  })
+  .setChartType('ColumnChart')
+  .setOptions({
+    title: 'Mean Monthly Rainfall (2016-2025), Kondoa and Bahi',
+    hAxis: {title: 'Month'},
+    vAxis: {title: 'Mean rainfall (mm/month)', viewWindow: {min: 0}},
+    colors: DISTRICT_COLORS,
+    legend: {position: 'top'}
+  });
+print(climatologyChart);
+
+
+// ----- 9.3 Annual total rainfall (2016-2025) -----
+var annualFC = ee.FeatureCollection(
+  ee.List.sequence(2016, 2025).map(function(y) {
+    y = ee.Number(y);
+    var yearFC = monthlyFC.filter(ee.Filter.eq('year', y));
+    return ee.FeatureCollection(DISTRICTS.map(function(d) {
+      return ee.Feature(null, {
+        year: y.format('%d'),
+        district: d,
+        rain_mm: yearFC
+          .filter(ee.Filter.eq('district', d))
+          .aggregate_sum('rain_mm')
+      });
+    }));
+  })
+).flatten();
+
+var annualChart = ui.Chart.feature
+  .groups({
+    features: annualFC.sort('year'),
+    xProperty: 'year',
+    yProperty: 'rain_mm',
+    seriesProperty: 'district'
+  })
+  .setChartType('ColumnChart')
+  .setOptions({
+    title: 'Annual Total Rainfall (CHIRPS), Kondoa and Bahi, 2016-2025',
+    hAxis: {title: 'Year'},
+    vAxis: {title: 'Rainfall (mm/year)', viewWindow: {min: 0}},
+    colors: DISTRICT_COLORS,
+    legend: {position: 'top'}
+  });
+print(annualChart);
+
+
+// ----- 9.4 Export chart data tables (optional) -----
+Export.table.toDrive({
+  collection: climatologyFC.sort('month_no'),
+  description: 'CHIRPS_monthly_climatology_2016_2025',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: ['month_no', 'month_name', 'district', 'rain_mm']
+});
+
+Export.table.toDrive({
+  collection: annualFC.sort('year'),
+  description: 'CHIRPS_annual_totals_2016_2025',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: ['year', 'district', 'rain_mm']
+});
+
+print('Charts: monthly series, seasonal cycle and annual totals are shown above.');
+print('Tip: click the pop-out icon on each chart, then Download PNG/SVG/CSV.');

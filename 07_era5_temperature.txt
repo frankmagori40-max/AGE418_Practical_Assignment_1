@@ -1,0 +1,298 @@
+// ============================================================
+// 07_era5_temperature
+// AGE 418 Practical Assignment 1: Kondoa and Bahi, Dodoma
+// ERA5-Land Daily: 2 m air temperature statistics
+// Monthly district-level analysis: January 2016 to November 2026
+// Temperature conversion: Kelvin to degrees Celsius
+// ============================================================
+
+
+// ---------- 0. SETTINGS ----------
+var START_DATE = '2016-01-01';
+var END_DATE = '2026-12-01';  // Exclusive end date; includes November 2026
+var N_MONTHS = 131;            // January 2016 through November 2026
+var SCALE_M = 11132;           // Approximate ERA5-Land pixel size in metres
+var MAP_START_DATE = '2016-01-01';
+var MAP_END_DATE = '2026-01-01';  // Complete calendar years 2016-2025
+
+
+// ---------- 1. STUDY AREA ----------
+// Google Earth Engine Cloud Asset
+var wards = ee.FeatureCollection(
+  'projects/age418-frank/assets/tz_wards_2022_gee'
+);
+
+// The asset is expected to contain the fields 'reg_name' and 'dist_name'.
+print('Ward boundary asset:', wards);
+print('Asset property names:', wards.first().propertyNames());
+
+var study = wards
+  .filter(ee.Filter.eq('reg_name', 'Dodoma'))
+  .filter(ee.Filter.inList('dist_name', ['Kondoa', 'Bahi']));
+
+print('Number of selected wards:', study.size());
+
+var aoi = study.geometry().simplify(500);
+
+// Create one feature for each district.
+var kondoaGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Kondoa'))
+  .geometry()
+  .simplify(500);
+
+var bahiGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Bahi'))
+  .geometry()
+  .simplify(500);
+
+var districtsFC = ee.FeatureCollection([
+  ee.Feature(kondoaGeometry, {district: 'Kondoa'}),
+  ee.Feature(bahiGeometry, {district: 'Bahi'})
+]);
+
+Map.centerObject(aoi, 8);
+
+Map.addLayer(
+  study.style({
+    color: '000000',
+    fillColor: '00000000',
+    width: 1
+  }),
+  {},
+  'Kondoa and Bahi Ward Boundaries'
+);
+
+
+// ---------- 2. LOAD ERA5-LAND DAILY AGGREGATED DATA ----------
+// Temperature bands are provided in Kelvin.
+var era5 = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+  .filterBounds(aoi)
+  .filterDate(START_DATE, END_DATE)
+  .select([
+    'temperature_2m',
+    'temperature_2m_min',
+    'temperature_2m_max'
+  ]);
+
+print('Number of ERA5-Land daily images:', era5.size());
+
+// Safely report the latest available image date.
+var latestDateText = ee.Algorithms.If(
+  era5.size().gt(0),
+  ee.Image(era5.sort('system:time_start', false).first())
+    .date()
+    .format('YYYY-MM-dd'),
+  'No ERA5-Land images found in the selected period'
+);
+
+print('Latest ERA5-Land image date:', latestDateText);
+
+
+// ---------- 3. CALCULATE TEMPERATURE STATISTICS ----------
+// T_mean:    Mean of daily mean 2 m air temperature.
+// Tmin_mean: Mean of daily minimum 2 m air temperature.
+// Tmax_mean: Mean of daily maximum 2 m air temperature.
+// Tmax_abs:  Highest daily maximum temperature in the period.
+// Tmin_abs:  Lowest daily minimum temperature in the period.
+//
+// All output bands are converted from Kelvin to degrees Celsius.
+var temperatureBandNames = [
+  'T_mean',
+  'Tmin_mean',
+  'Tmax_mean',
+  'Tmax_abs',
+  'Tmin_abs'
+];
+
+function calculateTemperatureStatistics(collection) {
+  var meanTemperatures = collection
+    .select([
+      'temperature_2m',
+      'temperature_2m_min',
+      'temperature_2m_max'
+    ])
+    .mean()
+    .rename(['T_mean', 'Tmin_mean', 'Tmax_mean']);
+
+  var maximumTemperature = collection
+    .select('temperature_2m_max')
+    .max()
+    .rename('Tmax_abs');
+
+  var minimumTemperature = collection
+    .select('temperature_2m_min')
+    .min()
+    .rename('Tmin_abs');
+
+  return ee.Image.cat([
+    meanTemperatures,
+    maximumTemperature,
+    minimumTemperature
+  ]).subtract(273.15).select(temperatureBandNames);
+}
+
+
+// ---------- 4. MONTHLY TEMPERATURE STATISTICS BY DISTRICT ----------
+var startDate = ee.Date(START_DATE);
+
+// Create a fully masked fallback image with the expected output bands.
+// This prevents missing-band errors when a month has no images.
+var emptyTemperatureImage = ee.Image.constant(
+  temperatureBandNames.map(function(bandName) {
+    return 0;
+  })
+)
+  .rename(temperatureBandNames)
+  .updateMask(ee.Image.constant(0));
+
+var monthlyFC = ee.FeatureCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(function(monthNumber) {
+    var monthStart = startDate.advance(monthNumber, 'month');
+    var monthEnd = monthStart.advance(1, 'month');
+
+    var monthlyCollection = era5.filterDate(monthStart, monthEnd);
+    var numberOfDays = monthlyCollection.size();
+
+    var monthlyTemperatureImage = ee.Image(ee.Algorithms.If(
+      numberOfDays.gt(0),
+      calculateTemperatureStatistics(monthlyCollection),
+      emptyTemperatureImage
+    ));
+
+    var districtStatistics = monthlyTemperatureImage.reduceRegions({
+      collection: districtsFC,
+      reducer: ee.Reducer.mean(),
+      scale: SCALE_M,
+      tileScale: 4
+    });
+
+    return districtStatistics.map(function(feature) {
+      return feature.set({
+        date: monthStart.format('YYYY-MM'),
+        n_days: numberOfDays
+      });
+    });
+  })
+).flatten();
+
+print(
+  'Monthly district-level temperature results (first 10 records):',
+  monthlyFC.limit(10)
+);
+
+
+// ---------- 5. EXPORT MONTHLY TEMPERATURE DATA TO GOOGLE DRIVE ----------
+Export.table.toDrive({
+  collection: monthlyFC,
+  description: 'ERA5_temp_monthly_by_district_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: [
+    'date',
+    'district',
+    'n_days',
+    'T_mean',
+    'Tmin_mean',
+    'Tmax_mean',
+    'Tmax_abs',
+    'Tmin_abs'
+  ]
+});
+
+
+// ---------- 6. LONG-TERM TEMPERATURE MAPS (2016-2025) ----------
+var longTermCollection = era5.filterDate(
+  MAP_START_DATE,
+  MAP_END_DATE
+);
+
+print(
+  'Number of ERA5-Land images used for the 2016-2025 maps:',
+  longTermCollection.size()
+);
+
+var longTermTemperature = calculateTemperatureStatistics(
+  longTermCollection
+).clip(aoi);
+
+// Calculate district-level long-term mean temperature statistics.
+var longTermDistrictStatistics = longTermTemperature
+  .select(['T_mean', 'Tmin_mean', 'Tmax_mean'])
+  .reduceRegions({
+    collection: districtsFC,
+    reducer: ee.Reducer.mean(),
+    scale: SCALE_M,
+    tileScale: 4
+  });
+
+print(
+  'Long-term mean temperature by district (degrees Celsius):',
+  longTermDistrictStatistics
+);
+
+
+// ---------- 7. DISPLAY TEMPERATURE MAPS ----------
+var temperaturePalette = [
+  '#313695',
+  '#74add1',
+  '#ffffbf',
+  '#fdae61',
+  '#a50026'
+];
+
+Map.addLayer(
+  longTermTemperature.select('T_mean'),
+  {
+    min: 18,
+    max: 28,
+    palette: temperaturePalette
+  },
+  'Mean 2 m Air Temperature 2016-2025 (degrees C)'
+);
+
+Map.addLayer(
+  longTermTemperature.select('Tmax_mean'),
+  {
+    min: 24,
+    max: 34,
+    palette: temperaturePalette
+  },
+  'Mean Daily Maximum Temperature 2016-2025 (degrees C)',
+  false
+);
+
+Map.addLayer(
+  longTermTemperature.select('Tmin_mean'),
+  {
+    min: 12,
+    max: 22,
+    palette: temperaturePalette
+  },
+  'Mean Daily Minimum Temperature 2016-2025 (degrees C)',
+  false
+);
+
+Map.addLayer(
+  study.style({
+    color: '000000',
+    fillColor: '00000000',
+    width: 1
+  }),
+  {},
+  'Ward Boundaries',
+  true
+);
+
+
+// ---------- 8. FINAL PROCESSING INFORMATION ----------
+print('PROCESSING SCRIPT INITIALIZED');
+print('Study area: Kondoa and Bahi Districts, Dodoma Region');
+print('Climate dataset: ERA5-Land Daily Aggregated');
+print('Temperature variable: 2 m air temperature');
+print('Temperature unit: degrees Celsius');
+print('Analysis start date:', START_DATE);
+print('Analysis end date (exclusive):', END_DATE);
+print('Monthly analysis period: January 2016 to November 2026');
+print('Long-term map period: 2016 to 2025');
+print('Output: Monthly district-level temperature statistics');
+print('To export the CSV file, open the Tasks tab and click RUN.');

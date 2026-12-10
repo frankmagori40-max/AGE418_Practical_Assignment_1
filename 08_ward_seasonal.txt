@@ -1,0 +1,182 @@
+// ============================================================
+// 08_ward_seasonal (v2: memory-safe)
+// AGE 418 Practical Assignment 1: Kondoa and Bahi, Dodoma
+// Seasonal ward-level analysis: NDVI, rainfall, temperature and elevation
+// Season: November-April | Seasons: 2016/17 to 2025/26
+// ============================================================
+
+// ---------- 0. SETTINGS ----------
+var YEARS = [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025];
+var VEG_SCALE_M = 1000;
+var CLIMATE_SCALE_M = 5000;
+var ASSET_ID = 'projects/age418-frank/assets/tz_wards_2022_gee';
+var SHOW_NDVI_MAP = true;   // set to false if the map layer still gives a memory error
+var MAP_YEAR = 2023;        // November 2023 - April 2024
+
+// ---------- 1. LOAD AND PREPARE WARD BOUNDARIES ----------
+// Expected asset fields: reg_name (region) and dist_name (district).
+var allWards = ee.FeatureCollection(ASSET_ID);
+print('Available asset fields:', allWards.first().propertyNames());
+
+var selectedWards = allWards
+  .filter(ee.Filter.eq('reg_name', 'Dodoma'))
+  .filter(ee.Filter.inList('dist_name', ['Kondoa', 'Bahi']));
+
+print('Number of selected wards (check this number):', selectedWards.size());
+print('Selected districts:', selectedWards.aggregate_array('dist_name').distinct());
+
+var wards = selectedWards.map(function (feature) {
+  return feature.set({
+    ward_id: feature.get('system:index'),
+    district: feature.get('dist_name'),
+    area_km2: feature.geometry().area(1).divide(1e6)
+  });
+});
+
+// Simplified copy used only for the zonal statistics (1 km pixels, so no loss of accuracy)
+var wardsForStats = wards.map(function (f) { return f.simplify(200); });
+
+var roi = wards.geometry();
+var roiBounds = roi.bounds();      // cheap geometry for filterBounds
+Map.centerObject(roi, 8);
+Map.addLayer(wards.style({color: '000000', fillColor: '00000000', width: 1}), {},
+  'Study Area Ward Boundaries');
+
+// ---------- 2. SEASONAL DATE FUNCTIONS ----------
+// Each season starts on November 1 and ends before May 1.
+function seasonStart(year) { return ee.Date.fromYMD(year, 11, 1); }
+function seasonEnd(year)   { return ee.Date.fromYMD(year + 1, 5, 1); }
+function seasonLabel(year) { return year + '/' + String(year + 1).slice(-2); }
+
+// ---------- 3. SENTINEL-2 SEASONAL NDVI ----------
+function calculateNDVI(image) {
+  var scl = image.select('SCL');
+  var badPixels = scl.eq(1).or(scl.eq(3)).or(scl.eq(8))
+    .or(scl.eq(9)).or(scl.eq(10)).or(scl.eq(11));
+  return image.updateMask(badPixels.not())
+    .normalizedDifference(['B8', 'B4'])
+    .rename('NDVI')
+    .copyProperties(image, ['system:time_start']);
+}
+
+function seasonalNDVI(year) {
+  return ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(roiBounds)
+    .filterDate(seasonStart(year), seasonEnd(year))
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 40))
+    .map(calculateNDVI)
+    .mean()
+    .rename('NDVI_' + year);
+}
+
+var ndviImage = ee.Image.cat(YEARS.map(seasonalNDVI));
+var ndviBandNames = YEARS.map(function (year) { return 'NDVI_' + year; });
+
+// ---------- 4. CHIRPS SEASONAL TOTAL RAINFALL ----------
+// Daily precipitation is in mm; the sum is the seasonal rainfall in mm.
+function seasonalRainfall(year) {
+  return ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+    .filterBounds(roiBounds)
+    .filterDate(seasonStart(year), seasonEnd(year))
+    .select('precipitation')
+    .sum()
+    .rename('P_' + year);
+}
+
+// ---------- 5. ERA5-LAND SEASONAL MEAN TEMPERATURE ----------
+// Convert Kelvin to degrees Celsius.
+function seasonalTemperature(year) {
+  return ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+    .filterBounds(roiBounds)
+    .filterDate(seasonStart(year), seasonEnd(year))
+    .select('temperature_2m')
+    .mean()
+    .subtract(273.15)
+    .rename('T_' + year);
+}
+
+var rainfallBandNames = YEARS.map(function (year) { return 'P_' + year; });
+var temperatureBandNames = YEARS.map(function (year) { return 'T_' + year; });
+
+var climateImage = ee.Image.cat(
+  YEARS.map(seasonalRainfall).concat(YEARS.map(seasonalTemperature))
+);
+
+// ---------- 6. ELEVATION ----------
+var elevationImage = ee.Image('USGS/SRTMGL1_003').select('elevation').rename('elevation');
+
+// ---------- 7. NDVI STATISTICS BY WARD ----------
+var vegetationStatistics = ndviImage.reduceRegions({
+  collection: wardsForStats,
+  reducer: ee.Reducer.mean(),
+  scale: VEG_SCALE_M,
+  tileScale: 16,
+  maxPixelsPerRegion: 1e8
+});
+
+// ---------- 8. CLIMATE AND ELEVATION STATISTICS BY WARD ----------
+var climateStatistics = climateImage.addBands(elevationImage).reduceRegions({
+  collection: wardsForStats,
+  reducer: ee.Reducer.mean(),
+  scale: CLIMATE_SCALE_M,
+  tileScale: 8,
+  maxPixelsPerRegion: 1e8
+});
+
+// ---------- 9. DISPLAY A SAMPLE SEASONAL NDVI MAP ----------
+// The layer is computed at 1 km, so the map tiles stay light (this avoids the
+// "memory capacity exceeded" layer error caused by 10 m scenes at every zoom level).
+if (SHOW_NDVI_MAP) {
+  var ndviPalette = ['#a6611a', '#dfc27d', '#f5f5f5', '#80cdc1', '#018571'];
+  var ndviDisplay = seasonalNDVI(MAP_YEAR)
+    .reproject({crs: 'EPSG:4326', scale: 1000})
+    .clip(roi);
+  Map.addLayer(ndviDisplay, {min: 0.1, max: 0.7, palette: ndviPalette},
+    'Seasonal NDVI ' + seasonLabel(MAP_YEAR) + ' (1 km)');
+}
+
+// ---------- 10. EXPORTS ----------
+// Tables without geometry (CSV): every attribute is kept, the geometry column is dropped.
+function noGeometry(fc) {
+  return fc.map(function (f) { return ee.Feature(null, f.toDictionary()); });
+}
+
+Export.table.toDrive({
+  collection: noGeometry(vegetationStatistics),
+  description: 'Wards_NDVI_seasonal_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV'
+});
+
+Export.table.toDrive({
+  collection: noGeometry(climateStatistics),
+  description: 'Wards_climate_elevation_seasonal_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV'
+});
+
+// Ward boundaries for QGIS (GeoJSON, and a Shapefile as a second option)
+Export.table.toDrive({
+  collection: wards,
+  description: 'Wards_geometry_Kondoa_Bahi',
+  folder: 'AGE418',
+  fileFormat: 'GeoJSON'
+});
+
+Export.table.toDrive({
+  collection: wards.select(['ward_name', 'ward_code', 'dist_name', 'area_km2']),
+  description: 'Wards_geometry_Kondoa_Bahi_SHP',
+  folder: 'AGE418',
+  fileFormat: 'SHP'
+});
+
+// ---------- 11. PROCESSING INFORMATION ----------
+print('SEASONAL WARD ANALYSIS (v2)');
+print('Study area: Kondoa and Bahi Districts, Dodoma Region');
+print('Ward asset:', ASSET_ID);
+print('Season: November to April, 2016/17 to 2025/26');
+print('Vegetation: Sentinel-2 SR Harmonized | Rainfall: CHIRPS Daily | Temperature: ERA5-Land | Elevation: SRTM 30 m');
+print('NDVI bands:', ndviBandNames);
+print('Rainfall bands:', rainfallBandNames);
+print('Temperature bands:', temperatureBandNames);
+print('Exports: two CSV files, one GeoJSON and one Shapefile. Open the Tasks tab and run each task.');

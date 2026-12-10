@@ -1,0 +1,226 @@
+// ============================================================
+// 03_sentinel2_indices
+// AGE 418 Practical Assignment 1: Kondoa and Bahi, Dodoma
+// Google Earth Engine - English version
+// Monthly analysis period: January 2016 to November 2026
+// ============================================================
+
+// 0. SETTINGS
+var START_DATE = '2016-01-01';
+var END_DATE = '2026-12-01';  // Exclusive end date: includes data through Nov 2026
+var N_MONTHS = 131;            // January 2016 to November 2026
+var SHOW_CHART = false;
+var MAP_YEAR = '2025';
+var SCALE_M = 5000;            // Coarse scale to reduce memory use
+
+// 1. STUDY AREA
+// Cloud Project: age418-frank
+// Cloud Asset: tz_wards_2022_gee
+var wards = ee.FeatureCollection(
+  'projects/age418-frank/assets/tz_wards_2022_gee'
+);
+
+print('Ward asset:', wards);
+print('Number of wards:', wards.size());
+print('Available property names:', wards.first().propertyNames());
+print('First ward record:', wards.first());
+
+// The NBS ward asset is expected to use reg_name and dist_name.
+var study = wards
+  .filter(ee.Filter.eq('reg_name', 'Dodoma'))
+  .filter(ee.Filter.inList('dist_name', ['Kondoa', 'Bahi']));
+
+print('Selected study-area wards:', study.size());
+
+var aoi = study.geometry().simplify(500);
+
+Map.centerObject(aoi, 8);
+Map.addLayer(
+  study.style({color: '000000', fillColor: '00000000', width: 1}),
+  {},
+  'Kondoa and Bahi ward boundaries'
+);
+
+// 2. CLOUD AND CLOUD-SHADOW MASK
+function maskS2(image) {
+  var scl = image.select('SCL');
+
+  // Remove defective pixels, cloud shadows, clouds, cirrus and snow/ice.
+  var goodPixels = scl.neq(1)
+    .and(scl.neq(3))
+    .and(scl.neq(8))
+    .and(scl.neq(9))
+    .and(scl.neq(10))
+    .and(scl.neq(11));
+
+  return image
+    .updateMask(goodPixels)
+    .select(['B2', 'B3', 'B4', 'B5', 'B8', 'B11', 'B12'])
+    .divide(10000)
+    .copyProperties(image, ['system:time_start']);
+}
+
+// 3. VEGETATION INDICES
+function addIndices(image) {
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('NDVI');
+
+  var evi = image.expression(
+    '2.5 * (N - R) / (N + 6 * R - 7.5 * B + 1)', {
+      N: image.select('B8'),
+      R: image.select('B4'),
+      B: image.select('B2')
+    }
+  ).rename('EVI');
+
+  var savi = image.expression(
+    '1.5 * (N - R) / (N + R + 0.5)', {
+      N: image.select('B8'),
+      R: image.select('B4')
+    }
+  ).rename('SAVI');
+
+  return image.addBands([ndvi, evi, savi])
+    .select(['NDVI', 'EVI', 'SAVI']);
+}
+
+// 4. SENTINEL-2 IMAGE COLLECTION
+var sentinel2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(aoi)
+  .filterDate(START_DATE, END_DATE)
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 40))
+  .map(maskS2)
+  .map(addIndices);
+
+print('Number of Sentinel-2 images:', sentinel2.size());
+
+// 5. MONTHLY VEGETATION-INDEX STATISTICS
+var indexNames = ['NDVI', 'EVI', 'SAVI'];
+var startDate = ee.Date(START_DATE);
+
+// IMPORTANT FIX:
+// Some months may contain no suitable Sentinel-2 images, or no unmasked
+// pixels over the study area. The code below handles those months safely.
+// Such months will have null index values instead of causing Dictionary.get errors.
+var monthlyFC = ee.FeatureCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(function(monthNumber) {
+    var monthStart = startDate.advance(monthNumber, 'month');
+    var monthEnd = monthStart.advance(1, 'month');
+
+    var monthlyCollection = sentinel2.filterDate(monthStart, monthEnd);
+    var imageCount = monthlyCollection.size();
+
+    // A masked three-band image is used when a month has no images.
+    var emptyImage = ee.Image.constant([0, 0, 0])
+      .rename(indexNames)
+      .updateMask(ee.Image.constant(0));
+
+    var monthlyImage = ee.Image(ee.Algorithms.If(
+      imageCount.gt(0),
+      monthlyCollection.median(),
+      emptyImage
+    ));
+
+    var statistics = monthlyImage.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: aoi,
+      scale: SCALE_M,
+      maxPixels: 1e9,
+      bestEffort: true,
+      tileScale: 16
+    });
+
+    // The default null prevents errors when a band has no valid pixels.
+    return ee.Feature(null, {
+      date: monthStart.format('YYYY-MM'),
+      NDVI: statistics.get('NDVI', null),
+      EVI: statistics.get('EVI', null),
+      SAVI: statistics.get('SAVI', null),
+      n_images: imageCount
+    });
+  })
+);
+
+print('Monthly vegetation-index results:', monthlyFC.limit(20));
+
+// Count months with no images. This helps identify gaps in the time series.
+print(
+  'Months with zero Sentinel-2 images:',
+  monthlyFC.filter(ee.Filter.eq('n_images', 0)).size()
+);
+
+// 6. CHART
+if (SHOW_CHART) {
+  // Null index values are automatically omitted from the chart.
+  var chart = ui.Chart.feature.byFeature(monthlyFC, 'date', indexNames)
+    .setChartType('LineChart')
+    .setOptions({
+      title: 'Monthly Mean Vegetation Indices: Kondoa and Bahi (2016–2026)',
+      vAxis: {title: 'Vegetation Index Value'},
+      hAxis: {
+        title: 'Month',
+        slantedText: true,
+        showTextEvery: 6
+      },
+      lineWidth: 1.5,
+      pointSize: 2
+    });
+
+  print(chart);
+}
+
+// 7. EXPORT MONTHLY DATA TO GOOGLE DRIVE
+Export.table.toDrive({
+  collection: monthlyFC,
+  description: 'S2_monthly_indices_Kondoa_Bahi_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: ['date', 'NDVI', 'EVI', 'SAVI', 'n_images']
+});
+
+// 8. NDVI MAP
+var mapStart = MAP_YEAR + '-01-01';
+var mapEnd = (Number(MAP_YEAR) + 1) + '-01-01';
+
+var mapCollection = sentinel2.filterDate(mapStart, mapEnd);
+print('Sentinel-2 images used for the NDVI map:', mapCollection.size());
+
+var ndviMap = mapCollection
+  .select('NDVI')
+  .median()
+  .clip(aoi);
+
+Map.addLayer(
+  ndviMap,
+  {
+    min: 0,
+    max: 0.8,
+    palette: [
+      '#d73027',
+      '#fee08b',
+      '#d9ef8b',
+      '#66bd63',
+      '#1a9850'
+    ]
+  },
+  'NDVI ' + MAP_YEAR + ' (Median)'
+);
+
+Map.addLayer(
+  study.style({
+    color: '000000',
+    fillColor: '00000000',
+    width: 1
+  }),
+  {},
+  'Ward Boundaries',
+  true
+);
+
+// 9. FINAL INFORMATION
+print('PROCESSING COMPLETED');
+print('Study area: Kondoa and Bahi Districts, Dodoma Region');
+print('Satellite dataset: Sentinel-2 Surface Reflectance Harmonized');
+print('Vegetation indices: NDVI, EVI and SAVI');
+print('Monthly observation period:', START_DATE, 'to', END_DATE);
+print('Map year:', MAP_YEAR);
+print('To export the CSV file, open the Tasks tab and click RUN.');

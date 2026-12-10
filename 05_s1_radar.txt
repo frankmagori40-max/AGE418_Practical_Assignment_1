@@ -1,0 +1,294 @@
+// ============================================================
+// 05_s1_radar
+// AGE 418 Practical Assignment 1: Kondoa and Bahi, Dodoma
+// Sentinel-1 GRD: VV, VH, VV/VH, VH/VV and RVI
+// Monthly district-level statistics: January 2016 to November 2026
+// Orbit direction: ASCENDING
+// ============================================================
+
+
+// ---------- 0. SETTINGS ----------
+var START_DATE = '2016-01-01';
+var END_DATE = '2026-12-01';  // Exclusive end date; includes November 2026
+var N_MONTHS = 131;            // January 2016 through November 2026
+var ORBIT = 'ASCENDING';       // Use one orbit direction for consistency
+var SCALE_M = 5000;            // Coarse scale to reduce processing load
+var MAP_YEAR = '2025';
+
+
+// ---------- 1. STUDY AREA ----------
+// Cloud Project: age418-frank
+// Cloud Asset: tz_wards_2022_gee
+var wards = ee.FeatureCollection(
+  'projects/age418-frank/assets/tz_wards_2022_gee'
+);
+
+print('Ward boundary asset:', wards);
+print('Available asset properties:', wards.first().propertyNames());
+
+// The ward asset is expected to contain reg_name and dist_name fields.
+var study = wards
+  .filter(ee.Filter.eq('reg_name', 'Dodoma'))
+  .filter(ee.Filter.inList('dist_name', ['Kondoa', 'Bahi']));
+
+print('Number of selected wards:', study.size());
+
+var aoi = study.geometry().simplify(500);
+
+// Create one feature for each district.
+var kondoaGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Kondoa'))
+  .geometry()
+  .simplify(500);
+
+var bahiGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Bahi'))
+  .geometry()
+  .simplify(500);
+
+var districtsFC = ee.FeatureCollection([
+  ee.Feature(kondoaGeometry, {district: 'Kondoa'}),
+  ee.Feature(bahiGeometry, {district: 'Bahi'})
+]);
+
+Map.centerObject(aoi, 8);
+Map.addLayer(
+  study.style({color: '000000', fillColor: '00000000', width: 1}),
+  {},
+  'Kondoa and Bahi Ward Boundaries'
+);
+
+
+// ---------- 2. LOAD AND FILTER SENTINEL-1 GRD ----------
+var sentinel1All = ee.ImageCollection('COPERNICUS/S1_GRD')
+  .filterBounds(aoi)
+  .filterDate(START_DATE, END_DATE)
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  .filter(ee.Filter.eq('orbitProperties_pass', ORBIT))
+  .filter(ee.Filter.listContains(
+    'transmitterReceiverPolarisation', 'VV'
+  ))
+  .filter(ee.Filter.listContains(
+    'transmitterReceiverPolarisation', 'VH'
+  ))
+  .select(['VV', 'VH']);
+
+print('Sentinel-1 images for selected orbit:', sentinel1All.size());
+print(
+  'Sentinel-1 images in January 2016:',
+  sentinel1All.filterDate('2016-01-01', '2016-02-01').size()
+);
+print(
+  'Sentinel-1 images in January 2025:',
+  sentinel1All.filterDate('2025-01-01', '2025-02-01').size()
+);
+
+
+// ---------- 3. CONVERT BACKSCATTER FROM dB TO LINEAR ----------
+/*
+  Sentinel-1 GRD VV and VH bands in COPERNICUS/S1_GRD are in dB.
+  Convert to linear power before calculating ratios and RVI.
+*/
+function convertToLinear(image) {
+  var linearImage = ee.Image.constant(10)
+    .pow(image.select(['VV', 'VH']).divide(10))
+    .rename(['VV', 'VH']);
+
+  return linearImage.copyProperties(image, ['system:time_start']);
+}
+
+var sentinel1Linear = sentinel1All.map(convertToLinear);
+
+
+// ---------- 4. CALCULATE RADAR INDICATORS ----------
+function calculateRadarIndices(linearImage) {
+  var vv = linearImage.select('VV');
+  var vh = linearImage.select('VH');
+
+  // Convert linear backscatter values to decibels.
+  var vvDb = vv.log10().multiply(10).rename('VV_dB');
+  var vhDb = vh.log10().multiply(10).rename('VH_dB');
+
+  // Difference in dB is equivalent to the VV/VH power ratio in dB.
+  var vvVhDb = vvDb.subtract(vhDb).rename('VV_VH_dB');
+
+  // Cross-polarisation to co-polarisation ratio in linear units.
+  var vhVv = vh.divide(vv).rename('VH_VV');
+
+  // Dual-polarisation Radar Vegetation Index.
+  var rvi = vh.multiply(4).divide(vv.add(vh)).rename('RVI');
+
+  return ee.Image.cat([
+    vvDb, vhDb, vvVhDb, vhVv, rvi
+  ]).copyProperties(linearImage, ['system:time_start']);
+}
+
+var radarBandNames = [
+  'VV_dB',
+  'VH_dB',
+  'VV_VH_dB',
+  'VH_VV',
+  'RVI'
+];
+
+
+// ---------- 5. MONTHLY STATISTICS FOR EACH DISTRICT ----------
+var startDate = ee.Date(START_DATE);
+
+// Fully masked fallback image with all expected bands.
+// This avoids missing-band errors in months with no Sentinel-1 scenes.
+var emptyImage = ee.Image.constant(
+  radarBandNames.map(function(bandName) {
+    return 0;
+  })
+).rename(radarBandNames).updateMask(ee.Image.constant(0));
+
+var monthlyFeatureCollection = ee.FeatureCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(function(monthNumber) {
+    var monthStart = startDate.advance(monthNumber, 'month');
+    var monthEnd = monthStart.advance(1, 'month');
+
+    var monthlyCollection = sentinel1Linear.filterDate(
+      monthStart, monthEnd
+    );
+
+    var imageCount = monthlyCollection.size();
+
+    // Calculate the monthly mean in linear power.
+    // Then derive the radar indicators from that monthly mean image.
+    var monthlyLinearMean = ee.Image(ee.Algorithms.If(
+      imageCount.gt(0),
+      monthlyCollection.mean(),
+      ee.Image.constant([0, 0]).rename(['VV', 'VH']).updateMask(
+        ee.Image.constant(0)
+      )
+    ));
+
+    var monthlyRadarImage = ee.Image(ee.Algorithms.If(
+      imageCount.gt(0),
+      calculateRadarIndices(monthlyLinearMean),
+      emptyImage
+    ));
+
+    // Calculate mean indicator values separately for Kondoa and Bahi.
+    var districtResults = monthlyRadarImage.reduceRegions({
+      collection: districtsFC,
+      reducer: ee.Reducer.mean(),
+      scale: SCALE_M,
+      tileScale: 16
+    });
+
+    return districtResults.map(function(feature) {
+      // The reducer has already added the radar-index properties.
+      // Only add the date and image count; do not call feature.get()
+      // with a third argument because Earth Engine accepts two arguments only.
+      return feature.set({
+        'date': monthStart.format('YYYY-MM'),
+        'n_images': imageCount
+      });
+    });
+  })
+).flatten();
+
+print(
+  'Monthly district-level radar results (first records):',
+  monthlyFeatureCollection.limit(10)
+);
+
+
+// ---------- 6. EXPORT MONTHLY RESULTS TO GOOGLE DRIVE ----------
+Export.table.toDrive({
+  collection: monthlyFeatureCollection,
+  description: 'S1_radar_monthly_by_district_2016_2026_ASC',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: [
+    'date',
+    'district',
+    'n_images',
+    'VV_dB',
+    'VH_dB',
+    'VV_VH_dB',
+    'VH_VV',
+    'RVI'
+  ]
+});
+
+
+// ---------- 7. RADAR MAP FOR THE SELECTED YEAR ----------
+var mapStartDate = MAP_YEAR + '-01-01';
+var mapEndDate = (Number(MAP_YEAR) + 1) + '-01-01';
+
+var mapCollection = sentinel1Linear.filterDate(
+  mapStartDate, mapEndDate
+);
+
+print('Sentinel-1 images used for the map year:', mapCollection.size());
+
+// Use the annual mean in linear power, then derive the radar indicators.
+var annualLinearMean = ee.Image(mapCollection.mean());
+
+// Explicitly cast the calculated result to ee.Image.
+// This ensures Earth Engine recognizes the object as an Image before clip().
+var annualRadarImage = ee.Image(
+  calculateRadarIndices(annualLinearMean)
+);
+
+// Clip the image to the study area.
+var annualRadarClipped = ee.Image(annualRadarImage).clip(aoi);
+
+// Apply a 30 m circular focal median to reduce speckle in the displayed map.
+// Use the positional-argument form for broad Earth Engine API compatibility.
+var radarMap = ee.Image(
+  annualRadarClipped.focalMedian(30, 'circle', 'meters')
+).clip(aoi);
+
+var radarPalette = [
+  '#000004',
+  '#8c2981',
+  '#fb8861',
+  '#fcfdbf'
+];
+
+Map.addLayer(
+  radarMap.select('VV_dB'),
+  {min: -16, max: -4, palette: radarPalette},
+  'VV Backscatter (dB) ' + MAP_YEAR
+);
+
+Map.addLayer(
+  radarMap.select('VH_dB'),
+  {min: -24, max: -10, palette: radarPalette},
+  'VH Backscatter (dB) ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  radarMap.select('RVI'),
+  {
+    min: 0.2,
+    max: 0.9,
+    palette: ['#d73027', '#fee08b', '#66bd63', '#1a9850']
+  },
+  'Radar Vegetation Index (RVI) ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  study.style({color: '000000', fillColor: '00000000', width: 1}),
+  {},
+  'Ward Boundaries',
+  true
+);
+
+
+// ---------- 8. FINAL PROCESSING INFORMATION ----------
+print('PROCESSING SCRIPT FINISHED');
+print('Study area: Kondoa and Bahi Districts, Dodoma Region');
+print('Satellite dataset: Sentinel-1 GRD');
+print('Instrument mode: IW');
+print('Orbit direction:', ORBIT);
+print('Radar indicators:', radarBandNames);
+print('Monthly analysis period:', START_DATE, 'to', END_DATE);
+print('Map year:', MAP_YEAR);
+print('To export the CSV file, open the Tasks tab and click RUN.');

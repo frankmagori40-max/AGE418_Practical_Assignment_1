@@ -1,0 +1,327 @@
+// ============================================================
+// 04_s2_ten_indices
+// AGE 418 Practical Assignment 1: Kondoa and Bahi, Dodoma
+// Ten Sentinel-2 vegetation and moisture indices
+// Monthly district-level statistics: January 2016 to November 2026
+// ============================================================
+
+
+// ---------- 0. SETTINGS ----------
+var START_DATE = '2016-01-01';
+var END_DATE = '2026-12-01';  // Exclusive end date; includes November 2026
+var N_MONTHS = 131;            // January 2016 through November 2026
+var SCALE_M = 5000;            // Coarse scale to reduce processing load
+var MAP_YEAR = '2025';
+
+
+// ---------- 1. STUDY AREA ----------
+// Cloud Project: age418-frank
+// Cloud Asset: tz_wards_2022_gee
+var wards = ee.FeatureCollection(
+  'projects/age418-frank/assets/tz_wards_2022_gee'
+);
+
+print('Ward boundary asset:', wards);
+print('Available asset properties:', wards.first().propertyNames());
+print('First ward record:', wards.first());
+
+// This asset is expected to contain reg_name and dist_name properties.
+var study = wards
+  .filter(ee.Filter.eq('reg_name', 'Dodoma'))
+  .filter(ee.Filter.inList('dist_name', ['Kondoa', 'Bahi']));
+
+print('Number of selected wards:', study.size());
+
+var aoi = study.geometry().simplify(500);
+
+// Create one geometry for each district.
+var kondoaGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Kondoa'))
+  .geometry()
+  .simplify(500);
+
+var bahiGeometry = study
+  .filter(ee.Filter.eq('dist_name', 'Bahi'))
+  .geometry()
+  .simplify(500);
+
+var districtsFC = ee.FeatureCollection([
+  ee.Feature(kondoaGeometry, {district: 'Kondoa'}),
+  ee.Feature(bahiGeometry, {district: 'Bahi'})
+]);
+
+Map.centerObject(aoi, 8);
+Map.addLayer(
+  study.style({color: '000000', fillColor: '00000000', width: 1}),
+  {},
+  'Kondoa and Bahi Ward Boundaries'
+);
+
+
+// ---------- 2. CLOUD AND CLOUD-SHADOW MASK ----------
+function maskS2(image) {
+  var scl = image.select('SCL');
+
+  // Remove defective pixels, cloud shadows, medium/high-probability clouds,
+  // thin cirrus and snow/ice.
+  var goodPixels = scl.neq(1)
+    .and(scl.neq(3))
+    .and(scl.neq(8))
+    .and(scl.neq(9))
+    .and(scl.neq(10))
+    .and(scl.neq(11));
+
+  return image
+    .updateMask(goodPixels)
+    .select(['B2', 'B3', 'B4', 'B5', 'B8', 'B11', 'B12'])
+    .divide(10000)
+    .copyProperties(image, ['system:time_start']);
+}
+
+
+// ---------- 3. CALCULATE THE TEN INDICES ----------
+function addIndices(image) {
+  var blue = image.select('B2');
+  var green = image.select('B3');
+  var red = image.select('B4');
+  var redEdge1 = image.select('B5');
+  var nir = image.select('B8');
+  var swir1 = image.select('B11');
+
+  // 1. Normalized Difference Vegetation Index
+  var ndvi = image.normalizedDifference(['B8', 'B4'])
+    .rename('NDVI');
+
+  // 2. Enhanced Vegetation Index
+  var evi = image.expression(
+    '2.5 * (N - R) / (N + 6 * R - 7.5 * B + 1)', {
+      N: nir,
+      R: red,
+      B: blue
+    }
+  ).rename('EVI');
+
+  // 3. Soil-Adjusted Vegetation Index
+  var savi = image.expression(
+    '1.5 * (N - R) / (N + R + 0.5)', {
+      N: nir,
+      R: red
+    }
+  ).rename('SAVI');
+
+  // 4. Modified Soil-Adjusted Vegetation Index (MSAVI2)
+  var msavi2 = image.expression(
+    '(2 * N + 1 - sqrt((2 * N + 1) * (2 * N + 1) - 8 * (N - R))) / 2',
+    {
+      N: nir,
+      R: red
+    }
+  ).rename('MSAVI2');
+
+  // 5. Optimized Soil-Adjusted Vegetation Index
+  var osavi = image.expression(
+    '(N - R) / (N + R + 0.16)', {
+      N: nir,
+      R: red
+    }
+  ).rename('OSAVI');
+
+  // 6. Green Normalized Difference Vegetation Index
+  var gndvi = image.normalizedDifference(['B8', 'B3'])
+    .rename('GNDVI');
+
+  // 7. Normalized Difference Red Edge Index
+  var ndre = image.normalizedDifference(['B8', 'B5'])
+    .rename('NDRE');
+
+  // 8. Normalized Difference Moisture Index
+  var ndmi = image.normalizedDifference(['B8', 'B11'])
+    .rename('NDMI');
+
+  // 9. Moisture Stress Index
+  var msi = swir1.divide(nir).rename('MSI');
+
+  // 10. Near-Infrared Reflectance of Vegetation
+  var nirv = ndvi.multiply(nir).rename('NIRv');
+
+  return ee.Image.cat([
+    ndvi, evi, savi, msavi2, osavi,
+    gndvi, ndre, ndmi, msi, nirv
+  ]).copyProperties(image, ['system:time_start']);
+}
+
+var indexNames = [
+  'NDVI', 'EVI', 'SAVI', 'MSAVI2', 'OSAVI',
+  'GNDVI', 'NDRE', 'NDMI', 'MSI', 'NIRv'
+];
+
+
+// ---------- 4. SENTINEL-2 IMAGE COLLECTION ----------
+var sentinel2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(aoi)
+  .filterDate(START_DATE, END_DATE)
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 40))
+  .map(maskS2)
+  .map(addIndices);
+
+print('Total Sentinel-2 images:', sentinel2.size());
+
+
+// ---------- 5. QUICK DATA AVAILABILITY CHECKS ----------
+print(
+  'Sentinel-2 images in January 2016:',
+  sentinel2.filterDate('2016-01-01', '2016-02-01').size()
+);
+print(
+  'Sentinel-2 images in January 2017:',
+  sentinel2.filterDate('2017-01-01', '2017-02-01').size()
+);
+print(
+  'Sentinel-2 images in January 2019:',
+  sentinel2.filterDate('2019-01-01', '2019-02-01').size()
+);
+print(
+  'Sentinel-2 images in January 2025:',
+  sentinel2.filterDate('2025-01-01', '2025-02-01').size()
+);
+
+
+// ---------- 6. MONTHLY STATISTICS FOR EACH DISTRICT ----------
+var startDate = ee.Date(START_DATE);
+
+// A fully masked image with all ten expected bands.
+// This prevents missing-band errors when a month has no images.
+var emptyImage = ee.Image.constant(
+  indexNames.map(function(indexName) {
+    return 0;
+  })
+).rename(indexNames).updateMask(ee.Image.constant(0));
+
+var monthlyFC = ee.FeatureCollection(
+  ee.List.sequence(0, N_MONTHS - 1).map(function(monthNumber) {
+    var monthStart = startDate.advance(monthNumber, 'month');
+    var monthEnd = monthStart.advance(1, 'month');
+
+    var monthlyCollection = sentinel2.filterDate(monthStart, monthEnd);
+    var imageCount = monthlyCollection.size();
+
+    var monthlyImage = ee.Image(ee.Algorithms.If(
+      imageCount.gt(0),
+      monthlyCollection.median(),
+      emptyImage
+    ));
+
+    // Calculate the spatial mean of each monthly median index image
+    // separately for Kondoa and Bahi.
+    var districtStatistics = monthlyImage.reduceRegions({
+      collection: districtsFC,
+      reducer: ee.Reducer.mean(),
+      scale: SCALE_M,
+      tileScale: 16
+    });
+
+    return districtStatistics.map(function(feature) {
+      return feature
+        .set('date', monthStart.format('YYYY-MM'))
+        .set('n_images', imageCount);
+    });
+  })
+).flatten();
+
+print('Monthly district-level results:', monthlyFC.limit(20));
+
+// The zero-image month count is intentionally not calculated here.
+// Aggregating the full monthly FeatureCollection can exceed Earth Engine memory.
+// The n_images column in the exported CSV identifies months with no images.
+print('Monthly results are ready. Check the n_images column in the exported CSV.');
+
+
+// ---------- 7. EXPORT THE MONTHLY CSV TO GOOGLE DRIVE ----------
+Export.table.toDrive({
+  collection: monthlyFC,
+  description: 'S2_10indices_monthly_by_district_2016_2026',
+  folder: 'AGE418',
+  fileFormat: 'CSV',
+  selectors: [
+    'date', 'district', 'n_images',
+    'NDVI', 'EVI', 'SAVI', 'MSAVI2', 'OSAVI',
+    'GNDVI', 'NDRE', 'NDMI', 'MSI', 'NIRv'
+  ]
+});
+
+
+// ---------- 8. MAPS FOR INDEX COMPARISON ----------
+var mapStart = MAP_YEAR + '-01-01';
+var mapEnd = (Number(MAP_YEAR) + 1) + '-01-01';
+
+var yearCollection = sentinel2.filterDate(mapStart, mapEnd);
+print('Sentinel-2 images used for the map year:', yearCollection.size());
+
+var annualMedian = yearCollection.median().clip(aoi);
+
+var vegetationPalette = [
+  '#d73027',
+  '#fee08b',
+  '#d9ef8b',
+  '#66bd63',
+  '#1a9850'
+];
+
+Map.addLayer(
+  annualMedian.select('NDVI'),
+  {min: 0, max: 0.8, palette: vegetationPalette},
+  'NDVI ' + MAP_YEAR
+);
+
+Map.addLayer(
+  annualMedian.select('EVI'),
+  {min: 0, max: 0.5, palette: vegetationPalette},
+  'EVI ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  annualMedian.select('SAVI'),
+  {min: 0, max: 0.6, palette: vegetationPalette},
+  'SAVI ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  annualMedian.select('NDRE'),
+  {min: 0, max: 0.5, palette: vegetationPalette},
+  'NDRE ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  annualMedian.select('NDMI'),
+  {min: -0.3, max: 0.4, palette: vegetationPalette},
+  'NDMI ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  annualMedian.select('NIRv'),
+  {min: 0, max: 0.3, palette: vegetationPalette},
+  'NIRv ' + MAP_YEAR,
+  false
+);
+
+Map.addLayer(
+  study.style({color: '000000', fillColor: '00000000', width: 1}),
+  {},
+  'Ward Boundaries',
+  true
+);
+
+
+// ---------- 9. FINAL PROCESSING INFORMATION ----------
+print('PROCESSING SCRIPT FINISHED');
+print('Study area: Kondoa and Bahi Districts, Dodoma Region');
+print('Satellite dataset: Sentinel-2 Surface Reflectance Harmonized');
+print('Number of indices:', indexNames.length);
+print('Indices:', indexNames);
+print('Monthly analysis period:', START_DATE, 'to', END_DATE);
+print('Map year:', MAP_YEAR);
+print('To export the CSV, open the Tasks tab and click RUN.');
